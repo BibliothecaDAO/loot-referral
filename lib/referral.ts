@@ -2,6 +2,8 @@
  * Utility functions for handling referral links
  */
 
+import { isValidStarknetAddress, normalizeStarknetAddress } from './starknet';
+
 const REFERRAL_STORAGE_KEY = 'loot_survivor_ref';
 
 /**
@@ -15,8 +17,8 @@ export function parseReferralFromUrl(url?: string): string | null {
   const urlObj = new URL(url || window.location.href);
   const refParam = urlObj.searchParams.get('ref');
   
-  if (refParam && refParam.startsWith('0x')) {
-    return refParam;
+  if (refParam && isValidStarknetAddress(refParam)) {
+    return normalizeStarknetAddress(refParam);
   }
   
   return null;
@@ -78,4 +80,3 @@ export function createReferralUrl(referrerAddress: string, baseUrl?: string): st
   // Fallback for SSR
   return `/play?ref=${referrerAddress}`;
 }
-

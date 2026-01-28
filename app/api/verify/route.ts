@@ -2,9 +2,23 @@ import { NextRequest, NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/lib/supabase';
 import { getClientIp, rateLimit } from '@/lib/rateLimit';
 import { lookupAddresses } from '@cartridge/controller';
+import { normalizeFeltHex, parseBlockNumber } from '@/lib/starknet';
+import { countPaidEntriesForReferees } from '@/lib/verify/referralEvents';
 
 // Server-only environment variables (not exposed to client)
-const LOOT_SURVIVOR_CONTRACT = process.env.NEXT_PUBLIC_LOOT_SURVIVOR_CONTRACT || '0x06f7c4350d6d5ee926b3ac4fa0c9c351055456e75c92227468d84232fc493a9c';
+const DEFAULT_GAME_CONTRACT =
+  process.env.NEXT_PUBLIC_LOOT_SURVIVOR_CONTRACT ||
+  '0x06f7c4350d6d5ee926b3ac4fa0c9c351055456e75c92227468d84232fc493a9c';
+const GAME_CONTRACTS = (process.env.GAME_CONTRACTS ? process.env.GAME_CONTRACTS.split(',') : [DEFAULT_GAME_CONTRACT])
+  .map((addr) => addr.trim())
+  .filter(Boolean);
+const PAID_ENTRY_EVENT_KEY_RAW = process.env.PAID_ENTRY_EVENT_KEY?.trim();
+const PAID_ENTRY_EVENT_KEY = PAID_ENTRY_EVENT_KEY_RAW ? normalizeFeltHex(PAID_ENTRY_EVENT_KEY_RAW) : null;
+const PAID_ENTRY_STATE_KEY = 'paid_entry';
+const PAID_ENTRY_PLAYER_INDEX = Number.isFinite(Number(process.env.PAID_ENTRY_PLAYER_INDEX ?? 0))
+  ? Number(process.env.PAID_ENTRY_PLAYER_INDEX ?? 0)
+  : 0;
+const EVENT_CACHE_TTL_MS = Number(process.env.VERIFY_EVENT_CACHE_TTL_MS ?? 300_000);
 const ALCHEMY_RPC_URL = process.env.STARKNET_RPC;
 const VERIFY_API_KEY = process.env.VERIFY_API_KEY;
 
@@ -88,41 +102,35 @@ type StarknetTransaction = {
   calls?: any[];
 };
 
-function parseBlockNumber(value: any): number | null {
-  if (value === null || value === undefined) return null;
-  if (typeof value === 'number' && Number.isFinite(value)) return value;
-  if (typeof value !== 'string') return null;
+type PaidEntryCache = {
+  createdAt: number;
+  fromBlock: number;
+  latestBlockNumber: number;
+  totalEvents: number;
+  newGameCountByReferee: Map<string, number>;
+};
 
-  const v = value.trim().toLowerCase();
-  if (!v) return null;
-  if (v.startsWith('0x')) {
-    const n = parseInt(v, 16);
-    return Number.isFinite(n) ? n : null;
-  }
-  if (/^\d+$/.test(v)) {
-    const n = parseInt(v, 10);
-    return Number.isFinite(n) ? n : null;
-  }
-  if (/^[0-9a-f]+$/.test(v)) {
-    const n = parseInt(`0x${v}`, 16);
-    return Number.isFinite(n) ? n : null;
-  }
-  return null;
-}
-
-function normalizeFeltHex(value: any): string | null {
-  if (typeof value !== 'string') return null;
-  const v = value.trim().toLowerCase();
-  if (!v) return null;
-  const hex = v.startsWith('0x') ? v.slice(2) : v;
-  if (!hex || !/^[0-9a-f]+$/.test(hex)) return null;
-  try {
-    const bn = BigInt(`0x${hex}`);
-    return `0x${bn.toString(16)}`;
-  } catch {
+function getPaidEntryCache(): PaidEntryCache | null {
+  const g = globalThis as any;
+  const cache = g.__verifyPaidEntryCache as PaidEntryCache | undefined;
+  if (!cache) return null;
+  if (Date.now() - cache.createdAt > EVENT_CACHE_TTL_MS) {
+    delete g.__verifyPaidEntryCache;
     return null;
   }
+  return cache;
 }
+
+function setPaidEntryCache(cache: PaidEntryCache) {
+  const g = globalThis as any;
+  g.__verifyPaidEntryCache = cache;
+}
+
+function clearPaidEntryCache() {
+  const g = globalThis as any;
+  delete g.__verifyPaidEntryCache;
+}
+
 
 async function rpcRequest<T = any>(method: string, params: any[]): Promise<T> {
   const response = await fetch(RPC_URL, {
@@ -421,7 +429,7 @@ async function fetchEventsForAddress(
   address: string,
   fromBlock: number,
   toBlock: number,
-  options?: { maxPages?: number; timeoutMs?: number }
+  options?: { maxPages?: number; timeoutMs?: number; keys?: string[] }
 ): Promise<StarknetEvent[]> {
   const events: StarknetEvent[] = [];
   const maxPages = options?.maxPages ?? 100; // Reduced from 10,000 to 100 default
@@ -444,7 +452,7 @@ async function fetchEventsForAddress(
       to_block: { block_number: toBlock },
       // In Starknet getEvents, "address" is the emitting contract/account ("from_address" in returned events)
       address,
-      keys: [],
+      keys: options?.keys ?? [],
       chunk_size: 1000,
     };
     if (continuationToken) filter.continuation_token = continuationToken;
@@ -502,7 +510,7 @@ function createConcurrencyLimiter(concurrency: number) {
 
 /**
  * Process referrals and update their game counts using accumulative SQL increments
- * Uses RPC function to atomically increment games_played and update last_checked_block
+ * Uses RPC function to atomically increment games_played and update referral_points
  *
  * User-activity + calldata verification strategy:
  * - newGameCountByReferee: map referee_address -> delta count computed from tx calldata matches
@@ -536,14 +544,14 @@ async function processReferrals(
         // Always update last_checked_block, even if 0 new games found (to move pointer forward)
         // Use SQL increment to atomically add new games to existing count
         try {
-          const { error: rpcError } = await supabaseAdmin.rpc('increment_game_count', {
-            row_id: referral.id,
-            new_games: newGameCount,
-            new_block: newLastCheckedBlock,
+          const { error: rpcError } = await supabaseAdmin.rpc('update_referral_points', {
+            p_referee_address: referral.referee_address,
+            p_game_count: newGameCount,
+            p_new_block: newLastCheckedBlock,
           });
 
           if (rpcError) {
-            logError(`[VERIFY] Error calling increment_game_count for referral ${referral.id}:`, rpcError);
+            logError(`[VERIFY] Error calling update_referral_points for referral ${referral.id}:`, rpcError);
             return { updated: 0, newlyVerified: 0 };
           }
 
@@ -650,6 +658,14 @@ export async function POST(request: NextRequest) {
       }
     }
 
+    if (!PAID_ENTRY_EVENT_KEY || PAID_ENTRY_EVENT_KEY === '0x0') {
+      return NextResponse.json(
+        { error: 'Server misconfigured: PAID_ENTRY_EVENT_KEY is not set' },
+        { status: 500, headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
+    const paidEntryEventKey = PAID_ENTRY_EVENT_KEY;
+
     // Ensure only one verification run happens per runtime at a time.
     const g = globalThis as any;
     if (g.__verifyInFlight) {
@@ -660,12 +676,25 @@ export async function POST(request: NextRequest) {
     }
     g.__verifyInFlight = true;
 
-    // Event-First Strategy Step 0: Fetch latest block height ONCE
-    logSensitive(`[VERIFY] Step 0: Fetching latest block number from Alchemy...`);
-    const latestBlockNumber = await getLatestBlockNumber();
-    logSensitive(
-      `[VERIFY] Latest block number: ${latestBlockNumber} (decimal), 0x${latestBlockNumber.toString(16)} (hex)`
-    );
+    const eventCache = getPaidEntryCache();
+    const canUseCache = batchOffset > 0 && eventCache;
+
+    let latestBlockNumber: number;
+    if (canUseCache) {
+      latestBlockNumber = eventCache.latestBlockNumber;
+      logSensitive(
+        `[VERIFY] Using cached paid-entry scan from ${eventCache.fromBlock} to ${latestBlockNumber} (${Math.round(
+          (Date.now() - eventCache.createdAt) / 1000
+        )}s old)`
+      );
+    } else {
+      // Event-First Strategy Step 0: Fetch latest block height ONCE
+      logSensitive(`[VERIFY] Step 0: Fetching latest block number from Alchemy...`);
+      latestBlockNumber = await getLatestBlockNumber();
+      logSensitive(
+        `[VERIFY] Latest block number: ${latestBlockNumber} (decimal), 0x${latestBlockNumber.toString(16)} (hex)`
+      );
+    }
 
     // Step 1: Process unverified referrals with batching
     logSensitive(`[VERIFY] Step 1: Fetching unverified referrals from Supabase...`);
@@ -706,137 +735,107 @@ export async function POST(request: NextRequest) {
     ];
 
     let verifiedUpdated = 0;
-    let totalEvents = 0;
-    let totalUniqueTxs = 0;
+    let totalEvents = canUseCache && eventCache ? eventCache.totalEvents : 0;
+    let newGameCountByReferee =
+      canUseCache && eventCache ? eventCache.newGameCountByReferee : new Map<string, number>();
+    let didScan = false;
 
     if (allReferrals.length > 0) {
-      const normalizedReferees: string[] = [];
-      const lastCheckedByReferee = new Map<string, number>();
-      for (const r of allReferrals) {
-        const n = normalizeFeltHex(r.referee_address);
-        if (!n) continue;
-        normalizedReferees.push(n);
-        lastCheckedByReferee.set(n, r.last_checked_block || 0);
-      }
+      if (!canUseCache) {
+        const { data: referralCheckRows, error: referralCheckError } = await supabaseAdmin
+          .from('referrals')
+          .select('referee_address, last_checked_block');
 
-      // Deduplicate addresses
-      const uniqueReferees = Array.from(new Set(normalizedReferees));
-
-      logSensitive(
-        `[VERIFY] Step 3: Broad event search for ${uniqueReferees.length} referees using per-address last_checked_block...`
-      );
-
-      // Chunk addresses into groups of 50 (as requested) and fetch per-address with concurrency
-      const ADDRESS_CHUNK = 50;
-      // Increased default concurrency from 3 to 5 for better throughput
-      const EVENT_CONCURRENCY = Number(process.env.VERIFY_EVENT_CONCURRENCY ?? 5);
-      const limitEvents = createConcurrencyLimiter(EVENT_CONCURRENCY);
-      
-      // Optimization: Skip addresses checked recently (within last N blocks)
-      const BLOCKS_TO_SKIP_RECENT = Number(process.env.VERIFY_SKIP_RECENT_BLOCKS ?? 100);
-      
-      // Add overall timeout check
-      const overallStartTime = Date.now();
-      const MAX_OVERALL_TIME_MS = 240_000; // 4 minutes
-
-      const activityPairs: Array<{ referee: string; blockNumber: number; txHash: string }> = [];
-      let missingTxHash = 0;
-      let missingBlockNumber = 0;
-
-      for (let i = 0; i < uniqueReferees.length; i += ADDRESS_CHUNK) {
-        // Check overall timeout
-        if (Date.now() - overallStartTime > MAX_OVERALL_TIME_MS) {
-          logError(`[VERIFY] Overall timeout reached, stopping event fetching`);
-          break;
+        if (referralCheckError) {
+          logError(`[VERIFY] Error fetching referral checkpoints:`, referralCheckError);
+          throw referralCheckError;
         }
 
-        const chunk = uniqueReferees.slice(i, i + ADDRESS_CHUNK);
-        logSensitive(`[VERIFY] Step 3: Scanning referee chunk ${i / ADDRESS_CHUNK + 1}/${Math.ceil(uniqueReferees.length / ADDRESS_CHUNK)} (${chunk.length} addresses)`);
+        const lastCheckedByReferee = new Map<string, number>();
+        let minLastChecked: number | null = null;
 
-        const chunkResults = await Promise.all(
-          chunk.map(referee =>
-            limitEvents(async () => {
-              try {
-                // Use per-address fromBlock instead of global min
-                const lastChecked = lastCheckedByReferee.get(referee) || 0;
-                const fromBlock = Math.max(0, lastChecked);
-                
-                // Optimization 1: Skip if checked very recently (within last N blocks)
-                const blocksSinceLastCheck = latestBlockNumber - fromBlock;
-                if (blocksSinceLastCheck < BLOCKS_TO_SKIP_RECENT) {
-                  logSensitive(
-                    `[VERIFY] Skipping ${referee} - checked recently (${blocksSinceLastCheck} blocks ago, threshold: ${BLOCKS_TO_SKIP_RECENT})`
-                  );
-                  return { referee, events: [] as StarknetEvent[] };
-                }
-                
-                // Limit pages and add timeout per address
-                const events = await fetchEventsForAddress(
-                  referee, 
-                  fromBlock, 
-                  latestBlockNumber,
-                  { maxPages: 50, timeoutMs: 20_000 } // 50 pages max, 20s timeout per address
-                );
-                return { referee, events };
-              } catch (e) {
-                logError(`[VERIFY] Error fetching events for referee ${referee}:`, e);
-                return { referee, events: [] as StarknetEvent[] };
-              }
-            })
-          )
-        );
-
-        for (const { referee, events } of chunkResults) {
-          totalEvents += events.length;
-          const lastChecked = lastCheckedByReferee.get(referee) || 0;
-
-          for (const ev of events) {
-            const bn = parseBlockNumber((ev as any)?.block_number);
-            if (bn === null) {
-              missingBlockNumber++;
-              continue;
-            }
-            if (bn <= lastChecked) continue; // per-user delta gating
-
-            const txHash = typeof ev.transaction_hash === 'string' ? ev.transaction_hash : null;
-            if (!txHash) {
-              missingTxHash++;
-              continue;
-            }
-            const pair = { referee, blockNumber: bn, txHash };
-            activityPairs.push(pair);
+        for (const r of referralCheckRows || []) {
+          const n = normalizeFeltHex(r.referee_address);
+          if (!n) continue;
+          const lastChecked = r.last_checked_block || 0;
+          lastCheckedByReferee.set(n, lastChecked);
+          if (minLastChecked === null || lastChecked < minLastChecked) {
+            minLastChecked = lastChecked;
           }
         }
+
+        if (lastCheckedByReferee.size > 0) {
+          const { data: verifyState, error: verifyStateError } = await supabaseAdmin
+            .from('verify_state')
+            .select('last_scanned_block')
+            .eq('state_key', PAID_ENTRY_STATE_KEY)
+            .maybeSingle();
+
+          if (verifyStateError) {
+            logError(`[VERIFY] Error fetching verify state:`, verifyStateError);
+            throw verifyStateError;
+          }
+
+          const lastScannedBlock = parseBlockNumber(verifyState?.last_scanned_block);
+          const baseline = lastScannedBlock ?? minLastChecked ?? 0;
+          const scanFromBlock = Math.max(0, baseline + 1);
+
+          logSensitive(
+            `[VERIFY] Step 3: Scanning paid-entry events from ${scanFromBlock} to ${latestBlockNumber} across ${GAME_CONTRACTS.length} contract(s)...`
+          );
+
+          const EVENT_CONCURRENCY = Number(process.env.VERIFY_EVENT_CONCURRENCY ?? 4);
+          const limitEvents = createConcurrencyLimiter(EVENT_CONCURRENCY);
+
+          if (scanFromBlock <= latestBlockNumber) {
+            const contractResults = await Promise.all(
+              GAME_CONTRACTS.map((contract) =>
+                limitEvents(async () => {
+                  try {
+                    const events = await fetchEventsForAddress(contract, scanFromBlock, latestBlockNumber, {
+                      maxPages: 100,
+                      timeoutMs: 30_000,
+                      keys: [paidEntryEventKey],
+                    });
+                    return { contract, events };
+                  } catch (e) {
+                    logError(`[VERIFY] Error fetching events for contract ${contract}:`, e);
+                    return { contract, events: [] as StarknetEvent[] };
+                  }
+                })
+              )
+            );
+
+            for (const { events } of contractResults) {
+              totalEvents += events.length;
+              const counts = countPaidEntriesForReferees(events, lastCheckedByReferee, PAID_ENTRY_PLAYER_INDEX);
+              for (const [referee, count] of counts.entries()) {
+                newGameCountByReferee.set(referee, (newGameCountByReferee.get(referee) || 0) + count);
+              }
+            }
+          } else {
+            logSensitive(`[VERIFY] No new blocks to scan (fromBlock > latestBlockNumber)`);
+          }
+
+          didScan = true;
+          setPaidEntryCache({
+            createdAt: Date.now(),
+            fromBlock: scanFromBlock,
+            latestBlockNumber,
+            totalEvents,
+            newGameCountByReferee,
+          });
+        } else {
+          logSensitive(`[VERIFY] No referrals found for paid-entry scanning`);
+        }
       }
 
-      // Step 4: Batch fetch transactions for only the hashes we saw in activity
-      const txHashes = Array.from(new Set(activityPairs.map(p => p.txHash)));
-      totalUniqueTxs = txHashes.length;
       logSensitive(
-        `[VERIFY] Step 4: Fetching ${totalUniqueTxs} unique transactions for calldata verification...`,
-        { totalEvents, activityPairs: activityPairs.length, missingTxHash, missingBlockNumber }
+        `[VERIFY] Step 4: Paid-entry matches found for ${newGameCountByReferee.size} referees`,
+        { totalEvents }
       );
 
-      const txMap = await batchGetTransactions(txHashes);
-      const selector = getStartGameSelector();
-
-      // Step 5: Calldata verification -> per-user newGameCount
-      const newGameCountByReferee = new Map<string, number>();
-      let matchedPairs = 0;
-
-      for (const pair of activityPairs) {
-        const tx = txMap.get(pair.txHash);
-        if (!txCalldataHasSelector(tx, selector)) continue;
-        matchedPairs++;
-        newGameCountByReferee.set(pair.referee, (newGameCountByReferee.get(pair.referee) || 0) + 1);
-      }
-
-      logSensitive(
-        `[VERIFY] Step 5: Selector matches found for ${newGameCountByReferee.size} referees`,
-        { matchedPairs }
-      );
-
-      // Step 6: Update DB in parallel (with concurrency limit) and move pointer for everyone
+      // Step 5: Update DB in parallel (with concurrency limit) and move pointer for everyone
       if (unverifiedReferrals && unverifiedReferrals.length > 0) {
         logSensitive(`[VERIFY] Found ${unverifiedReferrals.length} unverified referrals to check`);
         const result = await processReferrals(unverifiedReferrals, true, newGameCountByReferee, latestBlockNumber, 10);
@@ -980,6 +979,22 @@ export async function POST(request: NextRequest) {
     // hasMore is true if either query returned a full batch (indicating more records exist)
     const hasMore = unverifiedCount >= batchLimit || verifiedCount >= batchLimit;
 
+    if (!hasMore && (didScan || canUseCache)) {
+      const { error: verifyStateUpdateError } = await supabaseAdmin
+        .from('verify_state')
+        .upsert({
+          state_key: PAID_ENTRY_STATE_KEY,
+          last_scanned_block: latestBlockNumber,
+          updated_at: new Date().toISOString(),
+        });
+
+      if (verifyStateUpdateError) {
+        logError(`[VERIFY] Failed to update verify state:`, verifyStateUpdateError);
+      }
+
+      clearPaidEntryCache();
+    }
+
     const result = {
       message: `Processed ${totalProcessed} referrals. Updated ${totalUpdated} game counts. ${newlyVerified} newly verified. ${usernamesUpdated} usernames updated.`,
       newlyVerified,
@@ -990,7 +1005,6 @@ export async function POST(request: NextRequest) {
       total: totalProcessed,
       latestBlock: latestBlockNumber,
       eventsScanned: totalEvents,
-      txsFetched: totalUniqueTxs,
       batchLimit,
       batchOffset,
       hasMore, // Indicates if more batches needed
