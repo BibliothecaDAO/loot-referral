@@ -3,18 +3,12 @@ import { supabaseAdmin } from '@/lib/supabase';
 import { getClientIp, rateLimit } from '@/lib/rateLimit';
 import { lookupAddresses } from '@cartridge/controller';
 import { normalizeFeltHex, parseBlockNumber } from '@/lib/starknet';
+import { computeScanFromBlock } from '@/lib/trackedGames';
 import { countPaidEntriesForReferees } from '@/lib/verify/referralEvents';
 
 // Server-only environment variables (not exposed to client)
-const DEFAULT_GAME_CONTRACT =
-  process.env.NEXT_PUBLIC_LOOT_SURVIVOR_CONTRACT ||
-  '0x06f7c4350d6d5ee926b3ac4fa0c9c351055456e75c92227468d84232fc493a9c';
-const GAME_CONTRACTS = (process.env.GAME_CONTRACTS ? process.env.GAME_CONTRACTS.split(',') : [DEFAULT_GAME_CONTRACT])
-  .map((addr) => addr.trim())
-  .filter(Boolean);
 const PAID_ENTRY_EVENT_KEY_RAW = process.env.PAID_ENTRY_EVENT_KEY?.trim();
 const PAID_ENTRY_EVENT_KEY = PAID_ENTRY_EVENT_KEY_RAW ? normalizeFeltHex(PAID_ENTRY_EVENT_KEY_RAW) : null;
-const PAID_ENTRY_STATE_KEY = 'paid_entry';
 const PAID_ENTRY_PLAYER_INDEX = Number.isFinite(Number(process.env.PAID_ENTRY_PLAYER_INDEX ?? 0))
   ? Number(process.env.PAID_ENTRY_PLAYER_INDEX ?? 0)
   : 0;
@@ -85,6 +79,15 @@ type ReferralRow = {
   games_played?: number;
 };
 
+type TrackedGameRow = {
+  id: string;
+  address: string;
+  label?: string | null;
+  start_block: number | null;
+  last_scanned_block: number | null;
+  enabled?: boolean;
+};
+
 type StarknetEvent = {
   from_address?: string;
   block_number?: number | string;
@@ -108,6 +111,7 @@ type PaidEntryCache = {
   latestBlockNumber: number;
   totalEvents: number;
   newGameCountByReferee: Map<string, number>;
+  gameKey: string;
 };
 
 function getPaidEntryCache(): PaidEntryCache | null {
@@ -676,8 +680,32 @@ export async function POST(request: NextRequest) {
     }
     g.__verifyInFlight = true;
 
+    const { data: trackedGamesRaw, error: trackedGamesError } = await supabaseAdmin
+      .from('tracked_games')
+      .select('id, address, label, start_block, last_scanned_block, enabled')
+      .eq('enabled', true)
+      .order('created_at', { ascending: true });
+
+    if (trackedGamesError) {
+      logError(`[VERIFY] Error fetching tracked games:`, trackedGamesError);
+      throw trackedGamesError;
+    }
+
+    const trackedGames = (trackedGamesRaw || []) as TrackedGameRow[];
+
+    if (trackedGames.length === 0) {
+      return NextResponse.json(
+        { error: 'Server misconfigured: no tracked games configured' },
+        { status: 500, headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
+
+    const gameKey = trackedGames
+      .map((game) => `${game.id}:${game.address}:${game.start_block}:${game.last_scanned_block}`)
+      .join('|');
+
     const eventCache = getPaidEntryCache();
-    const canUseCache = batchOffset > 0 && eventCache;
+    const canUseCache = batchOffset > 0 && eventCache && eventCache.gameKey === gameKey;
 
     let latestBlockNumber: number;
     if (canUseCache) {
@@ -752,78 +780,68 @@ export async function POST(request: NextRequest) {
         }
 
         const lastCheckedByReferee = new Map<string, number>();
-        let minLastChecked: number | null = null;
 
         for (const r of referralCheckRows || []) {
           const n = normalizeFeltHex(r.referee_address);
           if (!n) continue;
           const lastChecked = r.last_checked_block || 0;
           lastCheckedByReferee.set(n, lastChecked);
-          if (minLastChecked === null || lastChecked < minLastChecked) {
-            minLastChecked = lastChecked;
-          }
         }
 
         if (lastCheckedByReferee.size > 0) {
-          const { data: verifyState, error: verifyStateError } = await supabaseAdmin
-            .from('verify_state')
-            .select('last_scanned_block')
-            .eq('state_key', PAID_ENTRY_STATE_KEY)
-            .maybeSingle();
-
-          if (verifyStateError) {
-            logError(`[VERIFY] Error fetching verify state:`, verifyStateError);
-            throw verifyStateError;
-          }
-
-          const lastScannedBlock = parseBlockNumber(verifyState?.last_scanned_block);
-          const baseline = lastScannedBlock ?? minLastChecked ?? 0;
-          const scanFromBlock = Math.max(0, baseline + 1);
-
-          logSensitive(
-            `[VERIFY] Step 3: Scanning paid-entry events from ${scanFromBlock} to ${latestBlockNumber} across ${GAME_CONTRACTS.length} contract(s)...`
-          );
-
           const EVENT_CONCURRENCY = Number(process.env.VERIFY_EVENT_CONCURRENCY ?? 4);
           const limitEvents = createConcurrencyLimiter(EVENT_CONCURRENCY);
+          const scanRanges: number[] = [];
 
-          if (scanFromBlock <= latestBlockNumber) {
-            const contractResults = await Promise.all(
-              GAME_CONTRACTS.map((contract) =>
-                limitEvents(async () => {
-                  try {
-                    const events = await fetchEventsForAddress(contract, scanFromBlock, latestBlockNumber, {
-                      maxPages: 100,
-                      timeoutMs: 30_000,
-                      keys: [paidEntryEventKey],
-                    });
-                    return { contract, events };
-                  } catch (e) {
-                    logError(`[VERIFY] Error fetching events for contract ${contract}:`, e);
-                    return { contract, events: [] as StarknetEvent[] };
-                  }
-                })
-              )
-            );
+          logSensitive(
+            `[VERIFY] Step 3: Scanning paid-entry events across ${trackedGames.length} tracked game(s) from their configured start blocks...`
+          );
 
-            for (const { events } of contractResults) {
-              totalEvents += events.length;
-              const counts = countPaidEntriesForReferees(events, lastCheckedByReferee, PAID_ENTRY_PLAYER_INDEX);
-              for (const [referee, count] of counts.entries()) {
-                newGameCountByReferee.set(referee, (newGameCountByReferee.get(referee) || 0) + count);
-              }
+          const contractResults = await Promise.all(
+            trackedGames.map((game) =>
+              limitEvents(async () => {
+                const startBlock = parseBlockNumber(game.start_block) ?? 0;
+                const lastScannedBlock = parseBlockNumber(game.last_scanned_block) ?? -1;
+                const fromBlock = computeScanFromBlock(startBlock, lastScannedBlock);
+
+                scanRanges.push(fromBlock);
+
+                if (fromBlock > latestBlockNumber) {
+                  return { game, events: [] as StarknetEvent[] };
+                }
+
+                try {
+                  const events = await fetchEventsForAddress(game.address, fromBlock, latestBlockNumber, {
+                    maxPages: 100,
+                    timeoutMs: 30_000,
+                    keys: [paidEntryEventKey],
+                  });
+                  return { game, events };
+                } catch (e) {
+                  logError(`[VERIFY] Error fetching events for contract ${game.address}:`, e);
+                  return { game, events: [] as StarknetEvent[] };
+                }
+              })
+            )
+          );
+
+          for (const { events } of contractResults) {
+            totalEvents += events.length;
+            const counts = countPaidEntriesForReferees(events, lastCheckedByReferee, PAID_ENTRY_PLAYER_INDEX);
+            for (const [referee, count] of counts.entries()) {
+              newGameCountByReferee.set(referee, (newGameCountByReferee.get(referee) || 0) + count);
             }
-          } else {
-            logSensitive(`[VERIFY] No new blocks to scan (fromBlock > latestBlockNumber)`);
           }
 
+          const minFromBlock = scanRanges.length > 0 ? Math.min(...scanRanges) : latestBlockNumber;
           didScan = true;
           setPaidEntryCache({
             createdAt: Date.now(),
-            fromBlock: scanFromBlock,
+            fromBlock: minFromBlock,
             latestBlockNumber,
             totalEvents,
             newGameCountByReferee,
+            gameKey,
           });
         } else {
           logSensitive(`[VERIFY] No referrals found for paid-entry scanning`);
@@ -980,16 +998,16 @@ export async function POST(request: NextRequest) {
     const hasMore = unverifiedCount >= batchLimit || verifiedCount >= batchLimit;
 
     if (!hasMore && (didScan || canUseCache)) {
-      const { error: verifyStateUpdateError } = await supabaseAdmin
-        .from('verify_state')
-        .upsert({
-          state_key: PAID_ENTRY_STATE_KEY,
+      const { error: trackedUpdateError } = await supabaseAdmin
+        .from('tracked_games')
+        .update({
           last_scanned_block: latestBlockNumber,
           updated_at: new Date().toISOString(),
-        });
+        })
+        .in('id', trackedGames.map((game) => game.id));
 
-      if (verifyStateUpdateError) {
-        logError(`[VERIFY] Failed to update verify state:`, verifyStateUpdateError);
+      if (trackedUpdateError) {
+        logError(`[VERIFY] Failed to update tracked game scan state:`, trackedUpdateError);
       }
 
       clearPaidEntryCache();
