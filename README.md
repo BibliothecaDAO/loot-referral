@@ -194,8 +194,41 @@ The wallet connection component:
 3. **Input Validation**: Address format validation is already implemented
 4. **Self-Referral Prevention**: The system prevents users from referring themselves
 
+## TODO (What Is Left)
+
+### Before release
+
+- [ ] **Fix scan-state safety in verifier**  
+  Do not advance `tracked_games.last_scanned_block` for contracts that failed to scan.  
+  Only move scan pointers for successfully scanned contracts, and surface failed contract IDs in the response/logs.
+
+- [ ] **Add migration safety for existing databases**  
+  Current migrations assume a fresh database. Add `ALTER TABLE`/backfill migrations for existing `referrals` deployments so new fields (`upline_addresses`, username fields, etc.) are guaranteed to exist before `update_referral_points` runs.
+
+- [ ] **Fix CI install reliability**  
+  `package.json` includes new test dependencies, but the lockfile is not in sync.  
+  Update `package-lock.json` and ensure `npm ci` passes in CI.
+
+- [ ] **Resolve failing tests in current setup**  
+  `tests/referral-utils.test.ts` fails due to `localStorage.clear` in the Node environment.  
+  Fix by using a proper storage mock or adjusting environment setup for that suite.
+
+- [ ] **Harden `/api/games/[id]` PATCH body validation**  
+  Reject non-object JSON bodies cleanly (400) before using `'field' in body` checks, to avoid runtime `TypeError`.
+
+### Important follow-up
+
+- [ ] **Add regression tests for verifier failure paths**  
+  Cover partial contract scan failures and confirm scan pointers do not skip unscanned ranges.
+
+- [ ] **Add integration tests for tracked games admin APIs**  
+  Include auth checks, duplicate address handling, invalid payloads, and start-block clamping behavior.
+
+- [ ] **Refresh outdated README sections**  
+  Parts of this README still describe older Starkscan-based flow and an older `/api/verify` response shape.  
+  Update docs to match current tracked-games + paid-entry-event verification logic.
+
 ## License
 
 MIT
-
 
