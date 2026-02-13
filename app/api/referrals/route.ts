@@ -2,6 +2,9 @@ import { NextRequest, NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/lib/supabase';
 import { getClientIp, rateLimit } from '@/lib/rateLimit';
 import { lookupAddresses } from '@cartridge/controller';
+import { isValidStarknetAddress, normalizeStarknetAddress } from '@/lib/starknet';
+import { buildUplineAddresses } from '@/lib/referralUpline';
+import { buildLeaderboard } from '@/lib/leaderboard';
 
 const STARKNET_RPC_URL = process.env.STARKNET_RPC;
 
@@ -142,16 +145,22 @@ export async function POST(request: NextRequest) {
 
     // Validate Starknet address format (starts with 0x and up to 64 hex chars)
     // Allow shorter lengths because Starknet addresses may omit leading zeros
-    const addressRegex = /^0x[a-fA-F0-9]{1,64}$/;
-    if (!addressRegex.test(refereeAddressRaw) || !addressRegex.test(referrerAddressRaw)) {
+    if (!isValidStarknetAddress(refereeAddressRaw) || !isValidStarknetAddress(referrerAddressRaw)) {
       return NextResponse.json(
         { error: 'Invalid Starknet address format' },
         { status: 400, headers: withCorsHeaders(request) }
       );
     }
 
-    const referee_address = refereeAddressRaw.toLowerCase();
-    const referrer_address = referrerAddressRaw.toLowerCase();
+    const referee_address = normalizeStarknetAddress(refereeAddressRaw);
+    const referrer_address = normalizeStarknetAddress(referrerAddressRaw);
+
+    if (!referee_address || !referrer_address) {
+      return NextResponse.json(
+        { error: 'Invalid Starknet address format' },
+        { status: 400, headers: withCorsHeaders(request) }
+      );
+    }
 
     // Prevent self-referral
     if (referee_address === referrer_address) {
@@ -179,12 +188,26 @@ export async function POST(request: NextRequest) {
       console.warn('[REFERRAL] Failed to lookup usernames:', usernameError);
     }
 
+    // Fetch referrer's upline (if any), then build new referee upline list
+    const { data: referrerRow, error: referrerLookupError } = await supabaseAdmin
+      .from('referrals')
+      .select('upline_addresses')
+      .eq('referee_address', referrer_address)
+      .maybeSingle();
+
+    if (referrerLookupError) {
+      throw referrerLookupError;
+    }
+
+    const upline_addresses = buildUplineAddresses(referrer_address, referrerRow?.upline_addresses || []);
+
     // Insert referral mapping
     const { data, error } = await supabaseAdmin
       .from('referrals')
       .insert({
-        referee_address: referee_address.toLowerCase(),
-        referrer_address: referrer_address.toLowerCase(),
+        referee_address,
+        referrer_address,
+        upline_addresses,
         referee_username,
         referrer_username,
         has_played: false,
@@ -202,6 +225,38 @@ export async function POST(request: NextRequest) {
         );
       }
       throw error;
+    }
+
+    // Ensure the referee has a referral_points row (so they can appear later as a referrer)
+    const { error: pointsError } = await supabaseAdmin
+      .from('referral_points')
+      .upsert(
+        {
+          address: referee_address,
+          direct_games: 0,
+          level2_games: 0,
+          level3_games: 0,
+          points_total: 0,
+        },
+        { onConflict: 'address' }
+      );
+
+    if (pointsError) {
+      try {
+        const rollbackQuery = supabaseAdmin.from('referrals').delete();
+        if (data?.id) {
+          rollbackQuery.eq('id', data.id);
+        } else {
+          rollbackQuery.eq('referee_address', referee_address);
+        }
+        const { error: rollbackError } = await rollbackQuery;
+        if (rollbackError) {
+          console.error('[REFERRAL] Failed to rollback referral insert after points error:', rollbackError);
+        }
+      } catch (rollbackError) {
+        console.error('[REFERRAL] Failed to rollback referral insert after points error:', rollbackError);
+      }
+      throw pointsError;
     }
 
     return NextResponse.json({ success: true, data }, { status: 201, headers: withCorsHeaders(request) });
@@ -228,62 +283,36 @@ export async function GET(request: NextRequest) {
       // - cached at CDN (s-maxage)
       // - only aggregated output (no raw rows)
 
-      // Get leaderboard data with games_played and usernames
-      // Filter for referrals that have actually played (has_played = true) and have games_played > 0
-      const { data, error } = await supabaseAdmin
-        .from('referrals')
-        .select('referrer_address, referrer_username, games_played')
-        .eq('has_played', true)
-        .gt('games_played', 0)
-        .not('referrer_address', 'is', null);
+      const { data: pointsRows, error: pointsError } = await supabaseAdmin
+        .from('referral_points')
+        .select('address, direct_games, level2_games, level3_games, points_total')
+        .gt('points_total', 0)
+        .order('points_total', { ascending: false })
+        .limit(100);
 
-      if (error) throw error;
+      if (pointsError) throw pointsError;
 
-      // Aggregate by referrer_address (normalize to lowercase for consistent grouping)
-      // Calculate points using formula: P = Σ(G_i)^1.3
-      // where G_i is the number of games played by each referee
-      const leaderboardMap = new Map<string, { players: number; points: number; referrer_address: string; referrer_username?: string }>();
-      
-      data?.forEach((ref) => {
-        const gamesPlayed = ref.games_played || 0;
-        // Normalize referrer_address to lowercase for consistent grouping
-        const normalizedReferrer = ref.referrer_address.toLowerCase().trim();
-        const existing = leaderboardMap.get(normalizedReferrer);
-        
-        // Calculate points for this referee: (games_played)^1.3
-        const points = Math.pow(gamesPlayed, 1.3);
-        
-        if (existing) {
-          leaderboardMap.set(normalizedReferrer, {
-            players: existing.players + 1,
-            points: existing.points + points,
-            referrer_address: existing.referrer_address, // Keep original case from first entry
-            referrer_username: existing.referrer_username || ref.referrer_username, // Use first non-null username
-          });
-        } else {
-          leaderboardMap.set(normalizedReferrer, {
-            players: 1,
-            points: points,
-            referrer_address: ref.referrer_address, // Keep original case
-            referrer_username: ref.referrer_username,
-          });
-        }
+      const addressSet = new Set<string>();
+      (pointsRows || []).forEach((row) => {
+        if (!row?.address) return;
+        const normalized = normalizeStarknetAddress(row.address);
+        if (normalized) addressSet.add(normalized);
+        addressSet.add(row.address.toLowerCase().trim());
       });
+      const addresses = Array.from(addressSet);
+      let referralRows: Array<{ referrer_address: string; referrer_username?: string | null }> = [];
 
-      // Convert to array and sort by points (descending)
-      const leaderboardData = Array.from(leaderboardMap.values())
-        .map(({ players, points, referrer_address, referrer_username }) => ({
-          referrer_address,
-          referrer_username,
-          total_points: players, // Keep this for backward compatibility (players onboarded)
-          points: Math.round(points * 100) / 100, // Round to 2 decimal places
-        }))
-        .sort((a, b) => b.points - a.points)
-        .slice(0, 100)
-        .map((item, index) => ({
-          rank: index + 1,
-          ...item,
-        }));
+      if (addresses.length > 0) {
+        const { data: referralsData, error: referralsError } = await supabaseAdmin
+          .from('referrals')
+          .select('referrer_address, referrer_username')
+          .in('referrer_address', addresses);
+
+        if (referralsError) throw referralsError;
+        referralRows = referralsData || [];
+      }
+
+      const leaderboardData = buildLeaderboard(pointsRows || [], referralRows).slice(0, 100);
 
       return NextResponse.json(
         { data: leaderboardData },
@@ -314,4 +343,3 @@ export async function GET(request: NextRequest) {
     );
   }
 }
-

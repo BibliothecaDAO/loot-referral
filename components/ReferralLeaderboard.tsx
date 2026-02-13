@@ -7,7 +7,8 @@ interface LeaderboardEntry {
   rank: number;
   referrer_address: string;
   referrer_username?: string; // Username from database (looked up server-side)
-  total_points: number; // Players onboarded
+  players?: number; // Direct referees
+  total_points?: number; // Backward compatibility
   points: number; // Calculated points using formula
 }
 
@@ -183,7 +184,7 @@ export function ReferralLeaderboard() {
                     )}
                   </td>
                   <td className="py-3 sm:py-4 px-1.5 sm:px-2 text-right whitespace-nowrap tabular-nums">
-                    <span className="text-white font-semibold text-sm sm:text-base">{entry.total_points}</span>
+                    <span className="text-white font-semibold text-sm sm:text-base">{entry.players ?? entry.total_points ?? 0}</span>
                   </td>
                   <td className="py-3 sm:py-4 px-1.5 sm:px-2 text-right whitespace-nowrap tabular-nums">
                     <span className="text-white font-semibold text-sm sm:text-base">{entry.points?.toFixed(2) || '0.00'}</span>
@@ -197,4 +198,3 @@ export function ReferralLeaderboard() {
     </div>
   );
 }
-

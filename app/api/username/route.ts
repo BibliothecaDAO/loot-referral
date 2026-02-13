@@ -1,24 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { lookupAddresses } from '@cartridge/controller';
 import { getClientIp, rateLimit } from '@/lib/rateLimit';
-
-/**
- * Normalize a felt/address hex string by removing leading zeros
- * This matches the format returned by Cartridge API
- */
-function normalizeFeltHex(value: any): string | null {
-  if (typeof value !== 'string') return null;
-  const v = value.trim().toLowerCase();
-  if (!v) return null;
-  const hex = v.startsWith('0x') ? v.slice(2) : v;
-  if (!hex || !/^[0-9a-f]+$/.test(hex)) return null;
-  try {
-    const bn = BigInt(`0x${hex}`);
-    return `0x${bn.toString(16)}`;
-  } catch {
-    return null;
-  }
-}
+import { normalizeFeltHex } from '@/lib/starknet';
 
 /**
  * GET /api/username?address=0x...
